@@ -91,6 +91,7 @@ function App() {
   const [sub2apiSettingsDraft, setSub2apiSettingsDraft] = useState(readSub2ApiSettings);
   const [sub2apiGroups, setSub2apiGroups] = useState([]);
   const [sub2apiProxies, setSub2apiProxies] = useState([]);
+  const [sub2apiLoadedConfig, setSub2apiLoadedConfig] = useState(null);
   const [sub2apiSettingsOpen, setSub2apiSettingsOpen] = useState(false);
   const [sub2apiSettingsError, setSub2apiSettingsError] = useState("");
   const [sub2apiGroupsLoading, setSub2apiGroupsLoading] = useState(false);
@@ -266,6 +267,17 @@ function App() {
     setSub2apiSettingsOpen(true);
   }
 
+  function addSub2ApiAccountsToBatch(emails) {
+    setBatchText((current) => {
+      const existing = new Set(current.split(/\r?\n/).map((line) => (line.match(/[^\s|,;:]+@[^\s|,;:-]+(?:-[^\s|,;:-]+)*/)?.[0] || "").toLowerCase()));
+      const additions = emails.filter((email) => !existing.has(email.toLowerCase()));
+      return [current.trimEnd(), ...additions].filter(Boolean).join("\n");
+    });
+    setSub2apiSettingsOpen(false);
+    setBatchError("");
+    setBatchOpen(true);
+  }
+
   async function loadSub2ApiOptions(settings = sub2apiSettingsDraft) {
     setSub2apiGroupsLoading(true);
     setSub2apiSettingsError("");
@@ -276,9 +288,11 @@ function App() {
       });
       setSub2apiGroups(Array.isArray(data.groups) ? data.groups : []);
       setSub2apiProxies(Array.isArray(data.proxies) ? data.proxies : []);
+      setSub2apiLoadedConfig({ baseUrl: settings.baseUrl, adminApiKey: settings.adminApiKey });
     } catch (requestError) {
       setSub2apiGroups([]);
       setSub2apiProxies([]);
+      setSub2apiLoadedConfig(null);
       setSub2apiSettingsError(requestError.message);
     } finally {
       setSub2apiGroupsLoading(false);
@@ -359,10 +373,14 @@ function App() {
         method: "POST",
         body: JSON.stringify({ ids, config: sub2apiSettings }),
       });
-      const result = data.result || {};
-      const created = result.account_created ?? result.success ?? data.uploaded;
-      const failed = result.account_failed ?? result.failed ?? 0;
-      setUploadNotice(`已上传 ${created} 条${failed ? `，失败 ${failed} 条` : ""}${data.skipped ? `，跳过未完成任务 ${data.skipped} 条` : ""}`);
+      const created = Number(data.created || 0);
+      const updated = Number(data.updated || 0);
+      const failed = Number(data.failed || 0);
+      const parts = [`新建 ${created} 条`];
+      if (updated) parts.push(`覆盖更新已有账号 ${updated} 条`);
+      if (failed) parts.push(`失败 ${failed} 条${data.errors?.[0]?.error ? `（${data.errors[0].error}）` : ""}`);
+      if (data.skipped) parts.push(`跳过未完成任务 ${data.skipped} 条`);
+      setUploadNotice(`已上传：${parts.join("，")}`);
       setSelectedJobIds(new Set());
       setError("");
     } catch (requestError) {
@@ -1289,6 +1307,14 @@ function App() {
                   </button>
                 </section>
               </fieldset>
+              {sub2apiLoadedConfig && (
+                <Sub2ApiAccountList
+                  token={token}
+                  config={sub2apiLoadedConfig}
+                  groups={sub2apiGroups}
+                  onAddToTasks={addSub2ApiAccountsToBatch}
+                />
+              )}
               <label className="settings-field wide-settings-field">
                 <span>代理 IP</span>
                 <select
@@ -2187,6 +2213,127 @@ function readSub2ApiSettings(value) {
     if (stored && typeof stored === "object") return normalizeSub2ApiSettings(stored);
   } catch {}
   return normalizeSub2ApiSettings({});
+}
+
+const SUB2API_ACCOUNT_STATUS_LABELS = { active: "正常", inactive: "停用", error: "异常" };
+
+function Sub2ApiAccountList({ token, config, groups, onAddToTasks }) {
+  const [selectedEmails, setSelectedEmails] = useState(() => new Set());
+  const [groupId, setGroupId] = useState("");
+  const [status, setStatus] = useState("");
+  const [page, setPage] = useState(1);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const groupNames = useMemo(() => new Map(groups.map((group) => [String(group.id), group.name])), [groups]);
+
+  useEffect(() => {
+    let canceled = false;
+    setLoading(true);
+    setError("");
+    apiFetch(token, "/api/sub2api/accounts", {
+      method: "POST",
+      body: JSON.stringify({ config, groupId, status, page }),
+    })
+      .then((data) => {
+        if (!canceled) setResult(data);
+      })
+      .catch((requestError) => {
+        if (!canceled) {
+          setResult(null);
+          setError(requestError.message);
+        }
+      })
+      .finally(() => {
+        if (!canceled) setLoading(false);
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [token, config, groupId, status, page, reloadKey]);
+
+  const pages = result?.pages || 1;
+  const pageEmails = (result?.items || []).map((account) => account.email).filter(Boolean);
+  const pageAllSelected = pageEmails.length > 0 && pageEmails.every((email) => selectedEmails.has(email));
+
+  function toggleEmail(email, checked) {
+    setSelectedEmails((current) => {
+      const next = new Set(current);
+      if (checked) next.add(email);
+      else next.delete(email);
+      return next;
+    });
+  }
+
+  function togglePage(checked) {
+    setSelectedEmails((current) => {
+      const next = new Set(current);
+      for (const email of pageEmails) {
+        if (checked) next.add(email);
+        else next.delete(email);
+      }
+      return next;
+    });
+  }
+
+  return (
+    <fieldset className="settings-field wide-settings-field sub2api-account-field">
+      <legend>号池账号{result ? `（共 ${result.total} 条）` : ""}</legend>
+      <section className="sub2api-account-toolbar">
+        <select aria-label="号池筛选" value={groupId} onChange={(event) => { setGroupId(event.target.value); setPage(1); }}>
+          <option value="">全部授权号池</option>
+          {groups.map((group) => <option key={group.id} value={String(group.id)}>{group.name}</option>)}
+        </select>
+        <select aria-label="状态筛选" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
+          <option value="">全部状态</option>
+          <option value="active">正常</option>
+          <option value="inactive">停用</option>
+          <option value="error">异常</option>
+        </select>
+        <button type="button" className="icon-button" onClick={() => setReloadKey((value) => value + 1)} disabled={loading} title="刷新">
+          <RefreshCw size={15} className={loading ? "spin" : ""} />
+        </button>
+      </section>
+      {error && <div className="sub2api-account-error" role="alert">{error}</div>}
+      {!error && (
+        <section className="sub2api-account-list" aria-busy={loading}>
+          {result?.items?.length ? result.items.map((account) => (
+            <label key={account.id} className="sub2api-account-row">
+              <input
+                type="checkbox"
+                checked={Boolean(account.email) && selectedEmails.has(account.email)}
+                disabled={!account.email}
+                onChange={(event) => toggleEmail(account.email, event.target.checked)}
+                title={account.email ? "选择后可加入任务列表" : "未读取到邮箱，无法加入任务列表"}
+              />
+              <span className="sub2api-account-name" title={account.name}>{account.email || account.name}</span>
+              <small>{account.groupIds.map((id) => groupNames.get(String(id)) || id).join("、") || "未分组"}</small>
+              <span className={`sub2api-account-status status-${account.status}`}>
+                {SUB2API_ACCOUNT_STATUS_LABELS[account.status] || account.status || "未知"}
+                {account.schedulable ? "" : " · 不调度"}
+              </span>
+            </label>
+          )) : <div className="sub2api-group-empty">{loading ? "正在读取账号…" : "该号池暂无账号"}</div>}
+        </section>
+      )}
+      <section className="sub2api-group-selection" aria-label="号池账号操作">
+        <span>已选 {selectedEmails.size} 个账号</span>
+        <button type="button" onClick={() => togglePage(!pageAllSelected)} disabled={!pageEmails.length}>
+          {pageAllSelected ? "取消本页" : "全选本页"}
+        </button>
+        <button type="button" onClick={() => setSelectedEmails(new Set())} disabled={!selectedEmails.size}>清空</button>
+        <button type="button" onClick={() => onAddToTasks([...selectedEmails])} disabled={!selectedEmails.size}>加入任务列表</button>
+      </section>
+      {pages > 1 && (
+        <section className="sub2api-group-selection">
+          <span>第 {page} / {pages} 页</span>
+          <button type="button" onClick={() => setPage((value) => value - 1)} disabled={loading || page <= 1}>上一页</button>
+          <button type="button" onClick={() => setPage((value) => value + 1)} disabled={loading || page >= pages}>下一页</button>
+        </section>
+      )}
+    </fieldset>
+  );
 }
 
 function formatSub2ApiProxy(proxy) {

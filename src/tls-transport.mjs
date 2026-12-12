@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -452,9 +453,11 @@ function findPythonCommand() {
   const configured = String(process.env.TOSUB2_PYTHON || "").trim();
   const candidates = configured
     ? [{ command: configured, args: [] }]
-    : process.platform === "win32"
-      ? [{ command: "python", args: [] }, { command: "py", args: ["-3"] }]
-      : [{ command: "python3", args: [] }, { command: "python", args: [] }];
+    : [
+        ...(process.platform === "win32"
+          ? [{ command: "python", args: [] }, { command: "py", args: ["-3"] }, ...windowsPythonInstallCandidates()]
+          : [{ command: "python3", args: [] }, { command: "python", args: [] }]),
+      ];
   for (const candidate of candidates) {
     const check = spawnSync(candidate.command, [...candidate.args, "-c", "import curl_cffi"], {
       stdio: "ignore",
@@ -463,6 +466,31 @@ function findPythonCommand() {
     if (check.status === 0) return candidate;
   }
   return null;
+}
+
+// Windows PATH 常优先命中 Microsoft Store 占位 python.exe；再探测本机正式安装路径。
+function windowsPythonInstallCandidates() {
+  const roots = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "Python") : "",
+    process.env.ProgramFiles || "",
+    process.env["ProgramFiles(x86)"] || "",
+  ].filter(Boolean);
+  const found = [];
+  for (const root of roots) {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^Python\d+/i.test(entry.name)) continue;
+      const command = path.join(root, entry.name, "python.exe");
+      if (fs.existsSync(command)) found.push({ command, args: [] });
+    }
+  }
+  // 新版本优先，避免先命中过旧安装。
+  return found.sort((a, b) => b.command.localeCompare(a.command));
 }
 
 function encodeBody(body) {

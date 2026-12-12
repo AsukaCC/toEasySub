@@ -34,6 +34,8 @@ const LOGIN_CHECKPOINT_FILENAME = "login-checkpoint.json";
 const TOTP_SETUP_RESULT_FILENAME = "totp-setup-result.json";
 const PASSWORD_ADD_RESULT_FILENAME = "password-add-result.json";
 const SUB2API_MONITOR_FILENAME = "sub2api-monitor.json";
+// 必须在顶部 await loadSub2ApiMonitorConfiguration() 之前初始化，否则会触发 TDZ。
+const SUB2API_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 5 * 60_000, 1_000);
 const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COOLDOWN_MS", 5 * 60_000, 0);
 const MAIL_POLL_INTERVAL_MS = 2_500;
@@ -395,45 +397,27 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/groups") {
     const body = await readJson(req);
     const config = normalizeSub2ApiConfig(body.config);
-    const payload = await requestSub2Api(config, "/api/v1/admin/groups/all?platform=openai");
-    const groups = Array.isArray(payload) ? payload : Array.isArray(payload?.data) ? payload.data : [];
-    sendJson(res, 200, {
-      groups: groups
-        .filter((group) => group && Number.isInteger(Number(group.id)))
-        .map((group) => ({
-          id: Number(group.id),
-          name: String(group.name || `号池 ${group.id}`),
-          status: String(group.status || "active"),
-        })),
-    });
+    sendJson(res, 200, { groups: await listSub2ApiGroups(config) });
     return;
   }
 
   if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/options") {
     const body = await readJson(req);
     const config = normalizeSub2ApiConfig(body.config);
-    const [groupPayload, proxyPayload] = await Promise.all([
-      requestSub2Api(config, "/api/v1/admin/groups/all?platform=openai"),
-      requestSub2Api(config, "/api/v1/admin/proxies/all"),
-    ]);
-    const groups = Array.isArray(groupPayload) ? groupPayload : Array.isArray(groupPayload?.data) ? groupPayload.data : [];
-    const proxies = Array.isArray(proxyPayload) ? proxyPayload : Array.isArray(proxyPayload?.data) ? proxyPayload.data : [];
-    sendJson(res, 200, {
-      groups: groups
-        .filter((group) => group && Number.isInteger(Number(group.id)))
-        .map((group) => ({ id: Number(group.id), name: String(group.name || `号池 ${group.id}`), status: String(group.status || "active") })),
-      proxies: proxies
-        .filter((proxy) => proxy && Number.isInteger(Number(proxy.id)))
-        .map((proxy) => ({
-          id: Number(proxy.id),
-          name: String(proxy.name || `代理 ${proxy.id}`),
-          protocol: String(proxy.protocol || ""),
-          host: String(proxy.host || ""),
-          port: Number(proxy.port || 0),
-          ipAddress: String(proxy.ip_address || ""),
-          status: String(proxy.status || "active"),
-        })),
+    const groups = await listSub2ApiGroups(config);
+    // 受限 Key 可能没有 proxies.read 权限，此时仍允许选择号池。
+    const proxies = await listSub2ApiProxies(config).catch((error) => {
+      if (error?.remoteStatus === 403) return [];
+      throw error;
     });
+    sendJson(res, 200, { groups, proxies });
+    return;
+  }
+
+  if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/accounts") {
+    const body = await readJson(req);
+    const config = normalizeSub2ApiConfig(body.config);
+    sendJson(res, 200, await listSub2ApiGroupAccounts(config, body));
     return;
   }
 
@@ -446,7 +430,30 @@ async function handleApi(req, res, requestUrl) {
     const payload = await buildSub2ApiUploadPayload(downloadable);
     const idempotencyKey = `tosub2-upload-${crypto.randomUUID()}`;
 
-    const accounts = payload.accounts.map((account) => {
+    // 号池里已有同邮箱账号时覆盖更新凭证，避免重新登录后重复创建。
+    let updated = 0;
+    let failed = 0;
+    const errors = [];
+    const newAccounts = [];
+    for (const account of payload.accounts) {
+      const email = sub2ApiAccountEmail(account);
+      const remoteAccounts = email ? await findSub2ApiAccountsByEmail(config, email) : [];
+      if (!remoteAccounts.length) {
+        newAccounts.push(account);
+        continue;
+      }
+      for (const remoteAccount of remoteAccounts) {
+        try {
+          await overwriteSub2ApiAccount(config, remoteAccount, account);
+          updated += 1;
+        } catch (error) {
+          failed += 1;
+          errors.push({ name: String(remoteAccount.name || email), error: String(error?.message || error).slice(0, 500) });
+        }
+      }
+    }
+
+    const accounts = newAccounts.map((account) => {
       const { proxy_key: _proxyKey, ...accountData } = account;
       const credentials = { ...(account.credentials || {}) };
       const extra = {
@@ -469,17 +476,49 @@ async function handleApi(req, res, requestUrl) {
         ...(config.priority !== null ? { priority: config.priority } : {}),
       };
     });
-    const result = await requestSub2Api(config, "/api/v1/admin/accounts/batch", {
-      method: "POST",
-      headers: { "Idempotency-Key": idempotencyKey },
-      body: JSON.stringify({ accounts }),
-    });
+    let result = null;
+    let created = 0;
+    if (accounts.length) {
+      try {
+        result = await requestSub2Api(config, "/api/v1/admin/accounts/batch", {
+          method: "POST",
+          headers: { "Idempotency-Key": idempotencyKey },
+          body: JSON.stringify({ accounts }),
+        });
+        const data = result?.data ?? result;
+        created = Number(data?.account_created ?? data?.success ?? accounts.length);
+        failed += Number(data?.account_failed ?? data?.failed ?? 0);
+      } catch (error) {
+        // EasySub2api 受限管理员 Key 不开放批量接口，只能逐个按字段白名单创建。
+        if (error?.remoteStatus !== 403 && error?.remoteStatus !== 404) {
+          if (!updated) throw error;
+          failed += accounts.length;
+          errors.push({ name: "批量创建", error: String(error?.message || error).slice(0, 500) });
+        } else {
+          try {
+            result = await createScopedSub2ApiAccounts(config, newAccounts);
+            created = result.success;
+            failed += result.failed;
+            errors.push(...result.errors);
+          } catch (scopedError) {
+            if (!updated) throw scopedError;
+            failed += newAccounts.length;
+            errors.push({ name: "逐个创建", error: String(scopedError?.message || scopedError).slice(0, 500) });
+          }
+        }
+      }
+    }
+    if (!created && !updated && errors.length) throw httpError(502, errors[0].error);
 
     sendJson(res, 200, {
       selected: selected.length,
       uploaded: downloadable.length,
       skipped: selected.length - downloadable.length,
       groupIds: config.groupIds,
+      created,
+      updated,
+      failed,
+      errors,
       result,
     });
     return;
@@ -2363,9 +2402,241 @@ async function buildSub2ApiUploadPayload(downloadable) {
   };
 }
 
+// EasySub2api 使用 UUID 字符串，原版 Sub2API 使用正整数；两种都保留原类型。
+function normalizeSub2ApiId(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? value : null;
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (SUB2API_UUID_PATTERN.test(text)) return text.toLowerCase();
+  if (!/^\d+$/.test(text)) return null;
+  return normalizeSub2ApiId(Number(text));
+}
+
+function sub2ApiIdKey(value) {
+  const id = normalizeSub2ApiId(value);
+  return id === null ? null : String(id);
+}
+
+function sub2ApiListItems(payload) {
+  const data = payload?.data ?? payload;
+  if (Array.isArray(data)) return data;
+  return Array.isArray(data?.items) ? data.items : [];
+}
+
+function mapSub2ApiRows(items, fields) {
+  const rows = new Map();
+  for (const item of items) {
+    const id = normalizeSub2ApiId(item?.id);
+    if (id === null || rows.has(String(id))) continue;
+    rows.set(String(id), { id, ...fields(item, id) });
+  }
+  return [...rows.values()];
+}
+
+async function listSub2ApiGroups(config) {
+  const payload = await requestSub2Api(config, "/api/v1/admin/groups/all?platform=openai");
+  return mapSub2ApiRows(sub2ApiListItems(payload), (group, id) => ({
+    name: String(group.name || `号池 ${id}`),
+    status: String(group.status || "active"),
+  }));
+}
+
+async function listSub2ApiProxies(config) {
+  // EasySub2api 的受限 Key 不带页码时只返回随机样本，必须逐页读取。
+  const rows = [];
+  for (let page = 1; page <= 100; page += 1) {
+    const payload = await requestSub2Api(config, `/api/v1/admin/proxies/all?page=${page}&page_size=100`);
+    const items = sub2ApiListItems(payload);
+    rows.push(...items);
+    const data = payload?.data ?? payload;
+    const pages = Number(data?.pages);
+    if (!items.length || Array.isArray(data) || !Number.isSafeInteger(pages) || page >= pages) break;
+  }
+  return mapSub2ApiRows(rows, (proxy, id) => ({
+    name: String(proxy.name || `代理 ${id}`),
+    protocol: String(proxy.protocol || ""),
+    host: String(proxy.host || ""),
+    port: Number(proxy.port || 0),
+    ipAddress: String(proxy.ip_address || ""),
+    status: String(proxy.status || "active"),
+  }));
+}
+
+async function listSub2ApiGroupAccounts(config, body = {}) {
+  const page = Number(body.page ?? 1);
+  if (!Number.isSafeInteger(page) || page < 1 || page > 100000) throw httpError(400, "页码无效");
+  const query = new URLSearchParams({ platform: "openai", lite: "true", page: String(page), page_size: "20" });
+  if (body.groupId != null && String(body.groupId).trim() !== "") {
+    const groupId = normalizeSub2ApiId(body.groupId);
+    if (groupId === null) throw httpError(400, "号池 ID 无效");
+    query.set("group", String(groupId));
+  }
+  const status = String(body.status || "").trim();
+  if (status) {
+    if (!["active", "inactive", "error"].includes(status)) throw httpError(400, "账号状态筛选无效");
+    query.set("status", status);
+  }
+  let payload;
+  try {
+    payload = await requestSub2Api(config, `/api/v1/admin/accounts?${query}`);
+  } catch (error) {
+    if (error?.remoteStatus === 403) {
+      throw httpError(403, "读取账号被拒绝：管理员 Key 需要 accounts.read 权限，且授权范围包含该号池");
+    }
+    throw error;
+  }
+  const data = payload?.data ?? payload;
+  const items = mapSub2ApiRows(sub2ApiListItems(payload), (account, id) => {
+    const groupIds = [
+      ...(Array.isArray(account.group_ids) ? account.group_ids : []),
+      ...(Array.isArray(account.account_groups) ? account.account_groups.map((item) => item?.group_id) : []),
+      ...(Array.isArray(account.groups) ? account.groups.map((item) => item?.id) : []),
+    ];
+    return {
+      name: String(account.name || id),
+      email: sub2ApiAccountEmail(account) || "",
+      type: String(account.type || ""),
+      status: String(account.status || ""),
+      schedulable: account.schedulable !== false,
+      groupIds: [...new Map(groupIds.map(normalizeSub2ApiId).filter((value) => value !== null).map((value) => [String(value), value])).values()],
+    };
+  });
+  const total = Number(data?.total ?? items.length);
+  const pages = Number(data?.pages);
+  return {
+    items,
+    page,
+    total: Number.isFinite(total) ? total : items.length,
+    pages: Number.isSafeInteger(pages) && pages > 0 ? pages : Math.max(1, Math.ceil(total / 20) || 1),
+  };
+}
+
+async function overwriteSub2ApiAccount(config, remoteAccount, localAccount, onWarning = () => {}) {
+  const accountId = normalizeSub2ApiId(remoteAccount?.id);
+  if (accountId === null) throw new Error("Sub2API 账号 ID 无效");
+  const accountPath = `/api/v1/admin/accounts/${encodeURIComponent(accountId)}`;
+  const credentials = {
+    ...(remoteAccount.credentials && typeof remoteAccount.credentials === "object" ? remoteAccount.credentials : {}),
+    ...localAccount.credentials,
+  };
+  const extra = {
+    ...(remoteAccount.extra && typeof remoteAccount.extra === "object" ? remoteAccount.extra : {}),
+    codex_fingerprint_mode: config.codexFingerprintMode,
+  };
+  let scoped = false;
+  try {
+    await requestSub2Api(config, accountPath, {
+      method: "PUT",
+      body: JSON.stringify({ credentials, extra }),
+    });
+  } catch (error) {
+    // EasySub2api 受限 Key 更新时拒绝 extra 和未授权凭证字段；服务端会合并其余凭证。
+    if (error?.remoteStatus !== 400 && error?.remoteStatus !== 403) throw error;
+    scoped = true;
+    await requestSub2Api(config, accountPath, {
+      method: "PUT",
+      body: JSON.stringify({ credentials: scopedSub2ApiCredentials(localAccount.extra, localAccount.credentials) }),
+    });
+  }
+  for (const [suffix, body, label] of [
+    ["clear-error", "{}", "清除错误状态"],
+    ["schedulable", JSON.stringify({ schedulable: true }), "恢复调度"],
+  ]) {
+    try {
+      await requestSub2Api(config, `${accountPath}/${suffix}`, { method: "POST", body });
+    } catch (error) {
+      if (!scoped || ![403, 404].includes(error?.remoteStatus)) throw error;
+      onWarning(`凭证已更新，但受限管理员 Key 无权${label}（账号 ${accountId}）。`);
+    }
+  }
+  return accountId;
+}
+
+async function findSub2ApiAccountsByEmail(config, email) {
+  const query = new URLSearchParams({ platform: "openai", search: email, page: "1", page_size: "100" });
+  let payload;
+  try {
+    payload = await requestSub2Api(config, `/api/v1/admin/accounts?${query}`);
+  } catch (error) {
+    // 没有 accounts.read 时无法查重，退回为新建账号。
+    if (error?.remoteStatus === 403) return [];
+    throw error;
+  }
+  const target = email.toLowerCase();
+  return sub2ApiListItems(payload).filter((account) => (
+    normalizeSub2ApiId(account?.id) !== null
+    && String(account.platform || "openai") === "openai"
+    && sub2ApiAccountEmail(account) === target
+  ));
+}
+
+const SCOPED_SUB2API_CREDENTIAL_KEYS = [
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "email",
+  "chatgpt_account_id",
+  "chatgpt_user_id",
+  "organization_id",
+  "plan_type",
+  "subscription_expires_at",
+  "client_id",
+];
+
+function scopedSub2ApiCredentials(...sources) {
+  const merged = Object.assign({}, ...sources.filter((source) => source && typeof source === "object"));
+  const credentials = {};
+  for (const key of SCOPED_SUB2API_CREDENTIAL_KEYS) {
+    const value = merged[key];
+    if (typeof value === "string" && value.trim() && value.length <= 4096) credentials[key] = value;
+  }
+  if (Number.isSafeInteger(merged.expires_at) && merged.expires_at >= 0) credentials.expires_at = merged.expires_at;
+  return credentials;
+}
+
+function scopedSub2ApiCreatePayload(account, config) {
+  const credentials = scopedSub2ApiCredentials(account.extra, account.credentials);
+  if (config.modelWhitelist.length) {
+    credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
+  }
+  // 受限 Key 的调度、网络字段需单独授权，只在用户明确填写时提交。
+  return {
+    name: String(account.name || `oauth---${credentials.email || crypto.randomUUID()}`).slice(0, 100),
+    platform: account.platform || "openai",
+    type: account.type || "oauth",
+    credentials,
+    group_ids: config.groupIds,
+    ...(config.proxyId ? { proxy_id: String(config.proxyId) } : {}),
+    ...(config.concurrency !== null ? { concurrency: config.concurrency } : {}),
+    ...(config.loadFactor !== null ? { load_factor: config.loadFactor } : {}),
+    ...(config.priority !== null ? { priority: config.priority } : {}),
+  };
+}
+
+async function createScopedSub2ApiAccounts(config, accounts) {
+  if (!config.groupIds.length) {
+    throw httpError(400, "受限管理员 Key 不能使用默认号池，请在 Sub2API 配置中选择目标号池");
+  }
+  const result = { success: 0, failed: 0, errors: [] };
+  for (const account of accounts) {
+    try {
+      await requestSub2Api(config, "/api/v1/admin/accounts", {
+        method: "POST",
+        body: JSON.stringify(scopedSub2ApiCreatePayload(account, config)),
+      });
+      result.success += 1;
+    } catch (error) {
+      result.failed += 1;
+      result.errors.push({ name: String(account.name || ""), error: String(error?.message || error).slice(0, 500) });
+    }
+  }
+  if (!result.success && result.errors.length) throw httpError(502, result.errors[0].error);
+  return result;
+}
+
 function normalizeSub2ApiConfig(value) {
   const config = value && typeof value === "object" ? value : {};
-  const baseUrl = String(config.baseUrl || "").trim().replace(/\/+$/, "");
+  const baseUrl = String(config.baseUrl || "").trim().replace(/\/+$/, "").replace(/\/(?:api\/)?v1(?:\/admin)?$/i, "");
   const adminApiKey = String(config.adminApiKey || "").trim();
   if (!baseUrl) throw httpError(400, "请填写 Sub2API 后端地址");
   let parsed;
@@ -2383,17 +2654,16 @@ function normalizeSub2ApiConfig(value) {
   const rawGroupIds = Array.isArray(config.groupIds)
     ? config.groupIds
     : String(config.groupId || "").trim() ? [config.groupId] : [];
-  const groupIds = [...new Set(rawGroupIds.map((value) => String(value).trim()).filter(Boolean))].map((value) => {
-    if (!/^\d+$/.test(value) || Number(value) <= 0 || Number(value) > Number.MAX_SAFE_INTEGER) {
-      throw httpError(400, "目标号池 ID 无效");
-    }
-    return Number(value);
-  });
-  const proxyText = String(config.proxyId || "").trim();
-  if (proxyText && (!/^\d+$/.test(proxyText) || Number(proxyText) <= 0 || Number(proxyText) > Number.MAX_SAFE_INTEGER)) {
-    throw httpError(400, "代理 ID 无效");
+  const groupIds = [];
+  for (const value of rawGroupIds) {
+    if (String(value ?? "").trim() === "") continue;
+    const id = normalizeSub2ApiId(value);
+    if (id === null) throw httpError(400, "目标号池 ID 无效");
+    if (!groupIds.some((existing) => String(existing) === String(id))) groupIds.push(id);
   }
-  const proxyId = proxyText ? Number(proxyText) : 0;
+  const proxyText = String(config.proxyId ?? "").trim();
+  const proxyId = proxyText ? normalizeSub2ApiId(config.proxyId) : null;
+  if (proxyText && proxyId === null) throw httpError(400, "代理 ID 无效");
   const concurrency = parseOptionalSub2ApiInteger(config.concurrency, "并发数", 0, 10000);
   const loadFactor = parseOptionalSub2ApiInteger(config.loadFactor, "负载因子", 0, 10000);
   const priority = parseOptionalSub2ApiInteger(config.priority, "优先级", 0, 10000);
@@ -2469,6 +2739,10 @@ async function performSub2ApiRequest(config, endpoint, options = {}) {
       const error = httpError(502, `Sub2API 返回 HTTP ${response.status}${message ? `：${message}` : ""}`);
       error.remoteStatus = response.status;
       throw error;
+    }
+    if (payload && typeof payload === "object" && payload.code != null && payload.code !== 0) {
+      const message = sub2ApiResponseMessage(payload, text).slice(0, 500);
+      throw httpError(502, `Sub2API 返回错误代码 ${payload.code}${message ? `：${message}` : ""}`);
     }
     return payload;
   } catch (error) {
@@ -2671,12 +2945,9 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
 }
 
 function createSub2ApiAutoRepairOperation(config, accounts) {
-  const validAccounts = accounts.filter((account) => {
-    const id = Number(account?.id);
-    return Number.isSafeInteger(id) && id > 0;
-  });
+  const validAccounts = accounts.filter((account) => normalizeSub2ApiId(account?.id) !== null);
   return {
-    accountIds: validAccounts.map((account) => Number(account.id)),
+    accountIds: validAccounts.map((account) => normalizeSub2ApiId(account.id)),
     accounts: validAccounts,
     backend: monitorBackendIdentity(config),
     config,
@@ -2689,9 +2960,10 @@ async function retryPendingSub2ApiUploads(config, summary) {
   for (const candidate of listUniqueJobs()) {
     await withEmailJobLock(candidate.email, async () => {
       const job = findJobByEmail(candidate.email);
-      const pendingIds = [...new Set(job?.autoRepairPendingAccountIds || [])]
-        .map(Number)
-        .filter((id) => Number.isSafeInteger(id) && id > 0);
+      const pendingIds = [...new Map((job?.autoRepairPendingAccountIds || [])
+        .map(normalizeSub2ApiId)
+        .filter((id) => id !== null)
+        .map((id) => [String(id), id])).values()];
       if (
         !job
         || pendingIds.length === 0
@@ -2720,8 +2992,8 @@ async function retryPendingSub2ApiUploads(config, summary) {
       }
 
       if (missingIds.length) {
-        const missing = new Set(missingIds);
-        job.autoRepairPendingAccountIds = pendingIds.filter((id) => !missing.has(id));
+        const missing = new Set(missingIds.map(String));
+        job.autoRepairPendingAccountIds = pendingIds.filter((id) => !missing.has(String(id)));
         appendJobLog(job, `[monitor] ${missingIds.length} 条待重传账号已从 Sub2API 删除，已停止重试。\n`);
       }
       if (!accounts.length) {
@@ -2742,9 +3014,9 @@ async function retryPendingSub2ApiUploads(config, summary) {
 
 async function getSub2ApiAccount(config, accountId) {
   try {
-    const payload = await requestSub2Api(config, `/api/v1/admin/accounts/${accountId}`);
+    const payload = await requestSub2Api(config, `/api/v1/admin/accounts/${encodeURIComponent(accountId)}`);
     const account = payload?.data && typeof payload.data === "object" ? payload.data : payload;
-    if (!account || Number(account.id) !== Number(accountId)) {
+    if (!account || sub2ApiIdKey(account.id) !== sub2ApiIdKey(accountId)) {
       throw new Error(`Sub2API 账号 ${accountId} 返回数据不完整`);
     }
     return account;
@@ -2789,11 +3061,12 @@ function sub2ApiAccountEmail(account) {
 
 function isSub2ApiAccountInMonitoredGroups(account, groupIds) {
   if (!groupIds.length) return true;
-  const accountGroupIds = [
+  const accountGroupIds = new Set([
     ...(Array.isArray(account?.group_ids) ? account.group_ids : []),
     ...(Array.isArray(account?.account_groups) ? account.account_groups.map((item) => item?.group_id) : []),
-  ].map(Number).filter(Number.isSafeInteger);
-  return groupIds.some((id) => accountGroupIds.includes(Number(id)));
+    ...(Array.isArray(account?.groups) ? account.groups.map((item) => item?.id) : []),
+  ].map(sub2ApiIdKey).filter((id) => id !== null));
+  return groupIds.some((id) => accountGroupIds.has(sub2ApiIdKey(id)));
 }
 
 function monitorBackendIdentity(config) {
@@ -2830,7 +3103,7 @@ function finishSub2ApiAutoRepairSuccess(job) {
 async function performSub2ApiAutoRepairSuccess(job) {
   const operation = job.autoRepairOperation;
   if (!operation) return false;
-  job.autoRepairPendingAccountIds = [...new Set(operation.accountIds)];
+  job.autoRepairPendingAccountIds = [...new Map(operation.accountIds.map((id) => [String(id), id])).values()];
   job.autoRepairPendingBackend = operation.backend;
   try {
     const payload = await buildSub2ApiUploadPayload([job]);
@@ -2838,32 +3111,15 @@ async function performSub2ApiAutoRepairSuccess(job) {
       || payload.accounts[0];
     if (!localAccount?.credentials) throw new Error("新授权文件中没有可更新的账号凭据");
 
-    const pendingIds = new Set(job.autoRepairPendingAccountIds);
+    const pendingIds = new Map(job.autoRepairPendingAccountIds.map((id) => [String(id), id]));
     for (const remoteAccount of operation.accounts) {
-      const accountId = Number(remoteAccount.id);
-      if (!Number.isSafeInteger(accountId) || accountId <= 0) continue;
-      const credentials = {
-        ...(remoteAccount.credentials && typeof remoteAccount.credentials === "object" ? remoteAccount.credentials : {}),
-        ...localAccount.credentials,
-      };
-      const extra = {
-        ...(remoteAccount.extra && typeof remoteAccount.extra === "object" ? remoteAccount.extra : {}),
-        codex_fingerprint_mode: operation.config.codexFingerprintMode,
-      };
-      await requestSub2Api(operation.config, `/api/v1/admin/accounts/${accountId}`, {
-        method: "PUT",
-        body: JSON.stringify({ credentials, extra }),
+      const accountId = normalizeSub2ApiId(remoteAccount.id);
+      if (accountId === null) continue;
+      await overwriteSub2ApiAccount(operation.config, remoteAccount, localAccount, (message) => {
+        appendJobLog(job, `[monitor] ${message}\n`);
       });
-      await requestSub2Api(operation.config, `/api/v1/admin/accounts/${accountId}/clear-error`, {
-        method: "POST",
-        body: "{}",
-      });
-      await requestSub2Api(operation.config, `/api/v1/admin/accounts/${accountId}/schedulable`, {
-        method: "POST",
-        body: JSON.stringify({ schedulable: true }),
-      });
-      pendingIds.delete(accountId);
-      job.autoRepairPendingAccountIds = [...pendingIds];
+      pendingIds.delete(String(accountId));
+      job.autoRepairPendingAccountIds = [...pendingIds.values()];
     }
 
     job.autoRepairLastSuccessAt = new Date().toISOString();
@@ -3790,7 +4046,7 @@ function restoredProxyRiskState(metadata = {}) {
 function restoredAutoRepairState(metadata = {}) {
   const requirements = metadata.last_auth_requirements;
   const pendingIds = Array.isArray(metadata.auto_repair_pending_account_ids)
-    ? metadata.auto_repair_pending_account_ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
+    ? metadata.auto_repair_pending_account_ids.map(normalizeSub2ApiId).filter((id) => id !== null)
     : [];
   return {
     lastAuthAutomated: metadata.last_auth_automated === true,
@@ -3810,7 +4066,7 @@ function restoredAutoRepairState(metadata = {}) {
     autoRepairLastAttemptAt: metadata.auto_repair_last_attempt_at || null,
     autoRepairLastSuccessAt: metadata.auto_repair_last_success_at || null,
     autoRepairLastError: metadata.auto_repair_last_error || null,
-    autoRepairPendingAccountIds: [...new Set(pendingIds)],
+    autoRepairPendingAccountIds: [...new Map(pendingIds.map((id) => [String(id), id])).values()],
     autoRepairPendingBackend: metadata.auto_repair_pending_backend || null,
     autoRepairOperation: null,
   };

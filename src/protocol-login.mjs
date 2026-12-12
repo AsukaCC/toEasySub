@@ -1032,16 +1032,33 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
 
   let authenticated;
   let loginMethod;
-  if (isPasswordLoginPage(authPage.finalUrl)) {
-    loginMethod = "password";
-    console.log("[3/5] Password login page reached.");
-    authenticated = await verifyPassword(client, {
-      authBase,
-      rl,
-      deviceId,
-      password,
-      referer: authPage.finalUrl,
-    });
+  let passwordPageUrl = isPasswordLoginPage(authPage.finalUrl) ? authPage.finalUrl : null;
+  // 配置了密码但 OpenAI 默认给出邮箱验证码页时，模拟网页“使用密码继续”切到密码登录。
+  if (!passwordPageUrl && password && isEmailVerificationPage(authPage.finalUrl)) {
+    passwordPageUrl = await trySwitchToPasswordLogin(client, { authBase, referer: authPage.finalUrl });
+  }
+  if (passwordPageUrl) {
+    try {
+      loginMethod = "password";
+      console.log("[3/5] Password login page reached.");
+      authenticated = await verifyPassword(client, {
+        authBase,
+        rl,
+        deviceId,
+        password,
+        referer: passwordPageUrl,
+      });
+    } catch (error) {
+      if (isPasswordLoginPage(authPage.finalUrl) || !isEmailVerificationPage(authPage.finalUrl) || isRejectedPasswordError(error)) {
+        throw error;
+      }
+      console.log(`[warn] 密码登录未成功，改用邮箱验证码：${String(error?.message || error).slice(0, 200)}`);
+      passwordPageUrl = null;
+      authenticated = undefined;
+    }
+  }
+  if (authenticated) {
+    // 已通过密码登录。
   } else if (isEmailVerificationPage(authPage.finalUrl)) {
     loginMethod = "email_otp";
     console.log(`[email-otp-requested-at] ${authRequestStartedAt}`);
@@ -1071,7 +1088,7 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
     deviceId,
     payload: authenticated,
     totpSecret,
-    referer: authPage.finalUrl,
+    referer: passwordPageUrl || authPage.finalUrl,
   });
   authenticated = await completeAccountProfileIfNeeded(client, {
     authBase,
@@ -1191,6 +1208,20 @@ function isRejectedTotpError(error) {
   return /(?:invalid|incorrect|wrong)[_\s-]*(?:totp|otp|code)|(?:totp|otp|code)[_\s-]*(?:invalid|incorrect|wrong)/i.test(
     String(error?.message || ""),
   );
+}
+
+async function trySwitchToPasswordLogin(client, { authBase, referer }) {
+  try {
+    const page = await client.follow(`${authBase}/log-in/password`, { referer });
+    if (isPasswordLoginPage(page.finalUrl)) {
+      console.log("[info] 已从邮箱验证码页切换到密码登录。");
+      return page.finalUrl;
+    }
+    console.log(`[info] 无法切换到密码登录，服务端返回 ${safeUrl(page.finalUrl)}，继续使用邮箱验证码。`);
+  } catch (error) {
+    console.log(`[info] 切换到密码登录失败，继续使用邮箱验证码：${String(error?.message || error).slice(0, 200)}`);
+  }
+  return null;
 }
 
 function isPasswordLoginPage(url) {
