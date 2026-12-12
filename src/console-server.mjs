@@ -7,6 +7,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { createServer as createViteServer } from "vite";
 import { createCredentialStore } from "./credential-store.mjs";
@@ -27,7 +28,8 @@ const MAX_PROXY_RISK_RETRIES = 10;
 const MAX_PROXY_CONNECTION_FAILURES = 20;
 const PROXY_CONNECTION_RETRY_BASE_MS = Math.max(1, Number(process.env.PROXY_CONNECTION_RETRY_BASE_MS || 1_000));
 const PROXY_CONNECTION_RETRY_MAX_MS = 15_000;
-const PAGE_SIZE = 20;
+const PAGE_SIZE = 50;
+const MAX_PAGE_SIZE = 500;
 const MAX_LOG_CHARS = 80_000;
 const JOB_META_FILENAME = "job-meta.json";
 const LOGIN_CHECKPOINT_FILENAME = "login-checkpoint.json";
@@ -127,7 +129,7 @@ const vite = await createViteServer({
   root: WEB_ROOT,
   configFile: false,
   appType: "spa",
-  plugins: [react()],
+  plugins: [tailwindcss(), react()],
   server: {
     middlewareMode: true,
     hmr: { port: hmrPort, clientPort: hmrPort },
@@ -230,14 +232,17 @@ async function handleApi(req, res, requestUrl) {
 
   if (req.method === "GET" && requestUrl.pathname === "/api/jobs") {
     const requestedPage = Math.max(1, Number.parseInt(requestUrl.searchParams.get("page") || "1", 10) || 1);
-    await sendJobsPage(res, requestedPage);
+    const requestedPageSize = normalizeJobsPageSize(requestUrl.searchParams.get("pageSize"));
+    await sendJobsPage(res, requestedPage, null, requestUrl.searchParams.get("search") || "", requestedPageSize);
     return;
   }
 
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/query") {
     const body = await readJson(req);
     const requestedPage = Math.max(1, Number.parseInt(body.page || "1", 10) || 1);
-    await sendJobsPage(res, requestedPage, normalizeEmailFilter(body.emails));
+    const requestedPageSize = normalizeJobsPageSize(body.pageSize);
+    const emails = Array.isArray(body.emails) && body.emails.length ? normalizeEmailFilter(body.emails) : null;
+    await sendJobsPage(res, requestedPage, emails, body.search || "", requestedPageSize);
     return;
   }
 
@@ -428,12 +433,24 @@ async function handleApi(req, res, requestUrl) {
     const downloadable = selected.filter((job) => job.resultSaved);
     if (downloadable.length === 0) throw httpError(409, "选中的任务里没有已完成的导入文件");
     const payload = await buildSub2ApiUploadPayload(downloadable);
+    const jobsByEmail = new Map();
+    for (const job of downloadable) {
+      await reloadMissingJobCredentials(job);
+      jobsByEmail.set(job.email.toLowerCase(), job);
+    }
+    for (const account of payload.accounts) {
+      const email = sub2ApiAccountEmail(account);
+      const job = email ? jobsByEmail.get(email) : null;
+      if (!job) continue;
+      account.credentials = { ...(account.credentials || {}), ...accountLoginFields(email, job) };
+    }
     const idempotencyKey = `tosub2-upload-${crypto.randomUUID()}`;
 
     // 号池里已有同邮箱账号时覆盖更新凭证，避免重新登录后重复创建。
     let updated = 0;
     let failed = 0;
     const errors = [];
+    const warnings = [];
     const newAccounts = [];
     for (const account of payload.accounts) {
       const email = sub2ApiAccountEmail(account);
@@ -444,7 +461,9 @@ async function handleApi(req, res, requestUrl) {
       }
       for (const remoteAccount of remoteAccounts) {
         try {
-          await overwriteSub2ApiAccount(config, remoteAccount, account);
+          await overwriteSub2ApiAccount(config, remoteAccount, account, (message) => {
+            warnings.push({ name: String(remoteAccount.name || email), error: message });
+          });
           updated += 1;
         } catch (error) {
           failed += 1;
@@ -453,29 +472,7 @@ async function handleApi(req, res, requestUrl) {
       }
     }
 
-    const accounts = newAccounts.map((account) => {
-      const { proxy_key: _proxyKey, ...accountData } = account;
-      const credentials = { ...(account.credentials || {}) };
-      const extra = {
-        ...(account.extra && typeof account.extra === "object" ? account.extra : {}),
-        codex_fingerprint_mode: config.codexFingerprintMode,
-      };
-      if (config.modelWhitelist.length) {
-        credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
-      }
-      return {
-        ...accountData,
-        credentials,
-        extra,
-        status: "active",
-        schedulable: true,
-        group_ids: config.groupIds.length ? config.groupIds : (account.group_ids || []),
-        ...(config.proxyId ? { proxy_id: config.proxyId } : {}),
-        ...(config.concurrency !== null ? { concurrency: config.concurrency } : {}),
-        ...(config.loadFactor !== null ? { load_factor: config.loadFactor } : {}),
-        ...(config.priority !== null ? { priority: config.priority } : {}),
-      };
-    });
+    const accounts = newAccounts.map((account) => scopedSub2ApiCreatePayload(account, config));
     let result = null;
     let created = 0;
     if (accounts.length) {
@@ -490,7 +487,7 @@ async function handleApi(req, res, requestUrl) {
         failed += Number(data?.account_failed ?? data?.failed ?? 0);
       } catch (error) {
         // EasySub2api 受限管理员 Key 不开放批量接口，只能逐个按字段白名单创建。
-        if (error?.remoteStatus !== 403 && error?.remoteStatus !== 404) {
+        if (![400, 403, 404].includes(error?.remoteStatus)) {
           if (!updated) throw error;
           failed += accounts.length;
           errors.push({ name: "批量创建", error: String(error?.message || error).slice(0, 500) });
@@ -500,6 +497,7 @@ async function handleApi(req, res, requestUrl) {
             created = result.success;
             failed += result.failed;
             errors.push(...result.errors);
+            warnings.push(...(result.warnings || []));
           } catch (scopedError) {
             if (!updated) throw scopedError;
             failed += newAccounts.length;
@@ -519,6 +517,7 @@ async function handleApi(req, res, requestUrl) {
       updated,
       failed,
       errors,
+      warnings,
       result,
     });
     return;
@@ -570,7 +569,7 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
-  const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|retry|regenerate|relogin|setup-2fa|add-password|logs|download|sms-number|luban-number))?$/.exec(requestUrl.pathname);
+  const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|retry|regenerate|relogin|setup-2fa|add-password|logs|download|credentials|sms-number|luban-number))?$/.exec(requestUrl.pathname);
   if (!match) {
     sendJson(res, 404, { error: "Not found" });
     return;
@@ -589,6 +588,22 @@ async function handleApi(req, res, requestUrl) {
   }
   if (req.method === "GET" && action === "download") {
     await downloadResult(res, job);
+    return;
+  }
+  if (req.method === "GET" && action === "credentials") {
+    await withEmailJobLock(job.email, () => reloadMissingJobCredentials(job));
+    sendJson(res, 200, {
+      id: job.id,
+      email: job.email,
+      password: job.password || "",
+      totpSecret: job.totpSecret || "",
+    });
+    return;
+  }
+  if (["POST", "PATCH"].includes(req.method) && action === "credentials") {
+    const body = await readJson(req);
+    await editJobAccountCredentials(job, body);
+    sendJson(res, 200, { job: publicJob(job) });
     return;
   }
   if (req.method === "POST" && ["sms-number", "luban-number"].includes(action)) {
@@ -646,22 +661,31 @@ async function handleApi(req, res, requestUrl) {
   sendJson(res, 405, { error: "Method not allowed" });
 }
 
-async function sendJobsPage(res, requestedPage, emailFilter = null) {
+function normalizeJobsPageSize(value) {
+  const parsed = Number.parseInt(String(value ?? ""), 10);
+  if (!Number.isInteger(parsed) || parsed < 10) return PAGE_SIZE;
+  return Math.min(MAX_PAGE_SIZE, parsed);
+}
+
+async function sendJobsPage(res, requestedPage, emailFilter = null, emailQuery = "", pageSize = PAGE_SIZE) {
   await syncCompletedOutputs();
   const allJobs = listUniqueJobs();
   const emailSet = emailFilter?.length ? new Set(emailFilter) : null;
-  const visibleJobs = emailSet
+  const query = String(emailQuery || "").trim().toLowerCase();
+  if (query.length > 200 || /[\r\n]/.test(query)) throw httpError(400, "邮箱查询内容无效");
+  let visibleJobs = emailSet
     ? allJobs.filter((job) => emailSet.has(job.email.toLowerCase()))
     : allJobs;
+  if (query) visibleJobs = visibleJobs.filter((job) => job.email.toLowerCase().includes(query));
   const total = visibleJobs.length;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, totalPages);
-  const start = (page - 1) * PAGE_SIZE;
+  const start = (page - 1) * pageSize;
   sendJson(res, 200, {
-    jobs: visibleJobs.slice(start, start + PAGE_SIZE).map(publicJob),
+    jobs: visibleJobs.slice(start, start + pageSize).map(publicJob),
     selection: visibleJobs.map(publicSelectionJob),
-    pagination: { page, pageSize: PAGE_SIZE, total, totalPages, totalAll: allJobs.length },
-    filter: { active: Boolean(emailSet), requested: emailFilter?.length || 0, matched: total },
+    pagination: { page, pageSize, total, totalPages, totalAll: allJobs.length },
+    filter: { active: Boolean(emailSet) || Boolean(query), requested: emailFilter?.length || 0, matched: total, search: query },
     stats: {
       active: allJobs.filter(occupiesActiveSlot).length,
       queued: allJobs.filter((job) => job.status === "queued").length,
@@ -2465,7 +2489,9 @@ async function listSub2ApiProxies(config) {
 async function listSub2ApiGroupAccounts(config, body = {}) {
   const page = Number(body.page ?? 1);
   if (!Number.isSafeInteger(page) || page < 1 || page > 100000) throw httpError(400, "页码无效");
-  const query = new URLSearchParams({ platform: "openai", lite: "true", page: String(page), page_size: "20" });
+  const requestedSize = Number(body.pageSize ?? 50);
+  const pageSize = Number.isSafeInteger(requestedSize) && requestedSize >= 1 && requestedSize <= 100 ? requestedSize : 50;
+  const query = new URLSearchParams({ platform: "openai", lite: "true", page: String(page), page_size: String(pageSize) });
   if (body.groupId != null && String(body.groupId).trim() !== "") {
     const groupId = normalizeSub2ApiId(body.groupId);
     if (groupId === null) throw httpError(400, "号池 ID 无效");
@@ -2475,6 +2501,12 @@ async function listSub2ApiGroupAccounts(config, body = {}) {
   if (status) {
     if (!["active", "inactive", "error"].includes(status)) throw httpError(400, "账号状态筛选无效");
     query.set("status", status);
+  }
+  const search = String(body.search || "").trim();
+  if (search) {
+    if (search.length > 200 || /[\r\n]/.test(search)) throw httpError(400, "邮箱查询内容无效");
+    // EasySub2api 按账号名包含匹配；toSub2 导入的名称形如 oauth---邮箱。
+    query.set("search", search);
   }
   let payload;
   try {
@@ -2507,36 +2539,44 @@ async function listSub2ApiGroupAccounts(config, body = {}) {
     items,
     page,
     total: Number.isFinite(total) ? total : items.length,
-    pages: Number.isSafeInteger(pages) && pages > 0 ? pages : Math.max(1, Math.ceil(total / 20) || 1),
+    pageSize,
+    pages: Number.isSafeInteger(pages) && pages > 0 ? pages : Math.max(1, Math.ceil(total / pageSize) || 1),
   };
+}
+
+function accountLoginFields(email, job) {
+  const fields = {};
+  const username = String(email || job?.email || "").trim();
+  if (username) fields.login_username = username;
+  if (typeof job?.password === "string" && job.password && job.password.length <= 4096) {
+    fields.login_password = job.password;
+  }
+  const totp = String(job?.totpSecret || "").replace(/[\s-]/g, "").replace(/=+$/g, "").toUpperCase();
+  if (/^[A-Z2-7]{8,128}$/.test(totp)) fields.login_totp_secret = totp;
+  return fields;
+}
+
+function loginFieldsFromCredentials(credentials = {}) {
+  const fields = {};
+  for (const key of ["login_username", "login_password", "login_totp_secret"]) {
+    const value = credentials?.[key];
+    if (typeof value === "string" && value && value.length <= 4096) fields[key] = value;
+  }
+  return fields;
 }
 
 async function overwriteSub2ApiAccount(config, remoteAccount, localAccount, onWarning = () => {}) {
   const accountId = normalizeSub2ApiId(remoteAccount?.id);
   if (accountId === null) throw new Error("Sub2API 账号 ID 无效");
   const accountPath = `/api/v1/admin/accounts/${encodeURIComponent(accountId)}`;
-  const credentials = {
-    ...(remoteAccount.credentials && typeof remoteAccount.credentials === "object" ? remoteAccount.credentials : {}),
-    ...localAccount.credentials,
-  };
-  const extra = {
-    ...(remoteAccount.extra && typeof remoteAccount.extra === "object" ? remoteAccount.extra : {}),
-    codex_fingerprint_mode: config.codexFingerprintMode,
-  };
-  let scoped = false;
-  try {
-    await requestSub2Api(config, accountPath, {
-      method: "PUT",
-      body: JSON.stringify({ credentials, extra }),
-    });
-  } catch (error) {
-    // EasySub2api 受限 Key 更新时拒绝 extra 和未授权凭证字段；服务端会合并其余凭证。
-    if (error?.remoteStatus !== 400 && error?.remoteStatus !== 403) throw error;
-    scoped = true;
-    await requestSub2Api(config, accountPath, {
-      method: "PUT",
-      body: JSON.stringify({ credentials: scopedSub2ApiCredentials(localAccount.extra, localAccount.credentials) }),
-    });
+  const login = loginFieldsFromCredentials(localAccount.credentials);
+  const credentials = scopedSub2ApiCredentials(localAccount.extra, localAccount.credentials);
+  await requestSub2Api(config, accountPath, {
+    method: "PUT",
+    body: JSON.stringify({ credentials }),
+  });
+  if (Object.keys(login).length) {
+    await saveSub2ApiLoginProfile(config, accountPath, remoteAccount, login, onWarning);
   }
   for (const [suffix, body, label] of [
     ["clear-error", "{}", "清除错误状态"],
@@ -2545,11 +2585,42 @@ async function overwriteSub2ApiAccount(config, remoteAccount, localAccount, onWa
     try {
       await requestSub2Api(config, `${accountPath}/${suffix}`, { method: "POST", body });
     } catch (error) {
-      if (!scoped || ![403, 404].includes(error?.remoteStatus)) throw error;
-      onWarning(`凭证已更新，但受限管理员 Key 无权${label}（账号 ${accountId}）。`);
+      onWarning(`凭证已更新，但未能${label}：${String(error?.message || error).slice(0, 200)}`);
     }
   }
   return accountId;
+}
+
+async function saveSub2ApiLoginProfile(config, accountPath, remoteAccount, login, onWarning = () => {}) {
+  const credentials = {};
+  if (login.login_username) credentials.login_username = login.login_username;
+  if (login.login_password) credentials.login_password = login.login_password;
+  if (login.login_totp_secret) credentials.login_totp_secret = login.login_totp_secret;
+  if (!Object.keys(credentials).length) return;
+  try {
+    await requestSub2Api(config, accountPath, {
+      method: "PUT",
+      body: JSON.stringify({ credentials }),
+    });
+  } catch (error) {
+    if ([400, 403].includes(error?.remoteStatus)) {
+      onWarning("OAuth 凭证已上传，但当前 Sub2API 版本或受限 Key 未开放登录资料字段（login_username / login_password / login_totp_secret），需升级部署最新 EasySub2api 或使用完整管理员 Key");
+      return;
+    }
+    throw httpError(502, `登录资料未分开写入。需要写入登录账号、登录密码和 2FA 密钥。${String(error?.message || error).slice(0, 300)}`);
+  }
+  const email = String(login.login_username || "").toLowerCase();
+  const notes = String(remoteAccount?.notes || "");
+  if (!email || !notes.toLowerCase().includes(`${email}----`)) return;
+  const kept = notes.split(/\r?\n/).map((item) => item.trim()).filter((item) => item && !item.toLowerCase().startsWith(`${email}----`));
+  try {
+    await requestSub2Api(config, accountPath, {
+      method: "PUT",
+      body: JSON.stringify({ notes: kept.join("\n") }),
+    });
+  } catch {
+    // 登录资料已写入对应字段，旧备注清理失败时保留原备注。
+  }
 }
 
 async function findSub2ApiAccountsByEmail(config, email) {
@@ -2594,18 +2665,37 @@ function scopedSub2ApiCredentials(...sources) {
   return credentials;
 }
 
-function scopedSub2ApiCreatePayload(account, config) {
+function easySubExtra(account) {
+  const source = account?.extra && typeof account.extra === "object" ? account.extra : {};
+  const extra = {};
+  if (typeof source.openai_long_context_billing_enabled === "boolean") {
+    extra.openai_long_context_billing_enabled = source.openai_long_context_billing_enabled;
+  }
+  if (typeof source.openai_oauth_responses_websockets_v2_enabled === "boolean") {
+    extra.openai_oauth_responses_websockets_v2_enabled = source.openai_oauth_responses_websockets_v2_enabled;
+  }
+  const socketMode = String(source.openai_oauth_responses_websockets_v2_mode || "").trim();
+  if (["off", "shared", "dedicated", "ctx_pool", "passthrough", "http_bridge"].includes(socketMode)) {
+    extra.openai_oauth_responses_websockets_v2_mode = socketMode;
+  }
+  return extra;
+}
+
+function scopedSub2ApiCreatePayload(account, config, includeLogin = true) {
   const credentials = scopedSub2ApiCredentials(account.extra, account.credentials);
+  if (includeLogin) Object.assign(credentials, loginFieldsFromCredentials(account.credentials));
   if (config.modelWhitelist.length) {
     credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
   }
-  // 受限 Key 的调度、网络字段需单独授权，只在用户明确填写时提交。
+  const extra = easySubExtra(account);
+  // 只提交 EasySub2api 账号创建接口接受的字段。调度和代理留空时不传。
   return {
     name: String(account.name || `oauth---${credentials.email || crypto.randomUUID()}`).slice(0, 100),
-    platform: account.platform || "openai",
-    type: account.type || "oauth",
+    platform: "openai",
+    type: "oauth",
     credentials,
-    group_ids: config.groupIds,
+    ...(Object.keys(extra).length ? { extra } : {}),
+    group_ids: (config.groupIds.length ? config.groupIds : account.group_ids || []).map(String),
     ...(config.proxyId ? { proxy_id: String(config.proxyId) } : {}),
     ...(config.concurrency !== null ? { concurrency: config.concurrency } : {}),
     ...(config.loadFactor !== null ? { load_factor: config.loadFactor } : {}),
@@ -2617,13 +2707,26 @@ async function createScopedSub2ApiAccounts(config, accounts) {
   if (!config.groupIds.length) {
     throw httpError(400, "受限管理员 Key 不能使用默认号池，请在 Sub2API 配置中选择目标号池");
   }
-  const result = { success: 0, failed: 0, errors: [] };
+  const result = { success: 0, failed: 0, errors: [], warnings: [] };
   for (const account of accounts) {
+    const login = loginFieldsFromCredentials(account.credentials);
     try {
-      await requestSub2Api(config, "/api/v1/admin/accounts", {
+      const created = await requestSub2Api(config, "/api/v1/admin/accounts", {
         method: "POST",
-        body: JSON.stringify(scopedSub2ApiCreatePayload(account, config)),
+        body: JSON.stringify(scopedSub2ApiCreatePayload(account, config, false)),
       });
+      const createdId = normalizeSub2ApiId(created?.data?.id ?? created?.id);
+      if (createdId && Object.keys(login).length) {
+        await saveSub2ApiLoginProfile(
+          config,
+          `/api/v1/admin/accounts/${encodeURIComponent(createdId)}`,
+          {},
+          login,
+          (message) => {
+            result.warnings.push({ name: String(account.name || ""), error: message });
+          },
+        );
+      }
       result.success += 1;
     } catch (error) {
       result.failed += 1;
@@ -3110,6 +3213,8 @@ async function performSub2ApiAutoRepairSuccess(job) {
     const localAccount = payload.accounts.find((account) => sub2ApiAccountEmail(account) === job.email.toLowerCase())
       || payload.accounts[0];
     if (!localAccount?.credentials) throw new Error("新授权文件中没有可更新的账号凭据");
+    await reloadMissingJobCredentials(job);
+    Object.assign(localAccount.credentials, accountLoginFields(job.email, job));
 
     const pendingIds = new Map(job.autoRepairPendingAccountIds.map((id) => [String(id), id]));
     for (const remoteAccount of operation.accounts) {
@@ -4532,6 +4637,100 @@ async function updateJobCredentials(job, credentials, options = {}) {
     touch(job);
     await saveJobMetadata(job);
   }
+}
+
+async function editJobAccountCredentials(job, body = {}) {
+  const nextEmail = String(body.email ?? job.email).trim();
+  if (!isEmail(nextEmail)) throw httpError(400, "请输入有效的邮箱地址");
+  if (body.password !== undefined && typeof body.password !== "string") {
+    throw httpError(400, "密码必须是文本");
+  }
+  if (body.totpSecret !== undefined && typeof body.totpSecret !== "string") {
+    throw httpError(400, "2FA 密钥必须是文本");
+  }
+
+  const oldKey = job.email.toLowerCase();
+  const newKey = nextEmail.toLowerCase();
+  const lockKeys = oldKey === newKey ? [oldKey] : [oldKey, newKey].sort();
+
+  const applyUpdate = async () => {
+    await reloadMissingJobCredentials(job);
+    if (oldKey !== newKey) {
+      const conflict = findJobByEmail(nextEmail);
+      if (conflict && conflict.id !== job.id) {
+        throw httpError(409, `邮箱 ${nextEmail} 已存在对应任务，无法重复修改`);
+      }
+    }
+
+    const nextPassword = body.password !== undefined ? body.password : (job.password || "");
+    const rawTotp = body.totpSecret !== undefined ? body.totpSecret.trim() : (job.totpSecret || "");
+    const nextTotpSecret = rawTotp ? normalizeTotpSecret(rawTotp) : "";
+    const nextLoginMode = nextPassword ? "password" : "email_otp";
+
+    const emailChanged = job.email !== nextEmail;
+    const changed = emailChanged
+      || job.password !== nextPassword
+      || job.totpSecret !== nextTotpSecret
+      || job.loginMode !== nextLoginMode;
+
+    const previousEmail = job.email;
+    await saveStoredLoginCredentials(nextEmail, {
+      password: nextPassword,
+      totpSecret: nextTotpSecret,
+      proxyUrl: job.proxyUrl,
+    });
+    if (oldKey !== newKey) {
+      await deleteStoredLoginCredentials(previousEmail).catch(() => {});
+    }
+
+    if (!changed) return;
+
+    job.email = nextEmail;
+    job.loginMode = nextLoginMode;
+    job.password = nextPassword;
+    job.totpSecret = nextTotpSecret;
+    job.hasPasswordCredential = Boolean(nextPassword);
+    job.hasTotpCredential = Boolean(nextTotpSecret);
+    job.totpKnownEnabled = Boolean(nextTotpSecret);
+
+    if (emailChanged && job.outputPath && (await fileExists(job.outputPath))) {
+      await syncOutputAccountEmail(job.outputPath, nextEmail);
+    }
+
+    recordJobOperation(job, "account_update");
+    appendJobLog(job, "[account] 已手动修改账号、密码或 2FA 密钥，敏感字段未写入日志。\n");
+    if (isActive(job.status) && job.status !== "queued") {
+      restartJobAfterConfigurationUpdate(job);
+    } else {
+      touch(job);
+      await saveJobMetadata(job);
+    }
+  };
+
+  if (lockKeys.length === 1) {
+    await withEmailJobLock(lockKeys[0], applyUpdate);
+  } else {
+    await withEmailJobLock(lockKeys[0], () => withEmailJobLock(lockKeys[1], applyUpdate));
+  }
+}
+
+async function syncOutputAccountEmail(outputPath, email) {
+  try {
+    const raw = await fs.readFile(outputPath, "utf8");
+    const data = JSON.parse(raw);
+    if (data?.type !== "sub2api-data" || !Array.isArray(data.accounts) || !data.accounts.length) return;
+    const account = data.accounts[0];
+    if (account && typeof account === "object") {
+      account.name = email;
+      if (account.extra && typeof account.extra === "object") account.extra.email = email;
+      if (account.credentials && typeof account.credentials === "object" && account.credentials.email) {
+        account.credentials.email = email;
+      }
+      const tempPath = `${outputPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      await fs.writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+      await fs.rename(tempPath, outputPath);
+    }
+  } catch {}
 }
 
 async function updateJobProxy(job, proxyUrl) {

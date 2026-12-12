@@ -29,11 +29,15 @@
   },
   "homepage": "https://github.com/poxiao33/toSub2#readme",
   "dependencies": {
+    "@asukacc/liquid-sc": "^0.4.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tanstack/react-virtual": "^3.14.34",
     "@vitejs/plugin-react": "^5.1.1",
     "jsdom": "26.1.0",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "tailwindcss": "^4.3.5",
     "vite": "^6.4.2"
   },
   "engines": {
