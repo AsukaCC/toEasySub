@@ -20,14 +20,6 @@
   ],
   "author": "poxiao33",
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/poxiao33/toSub2.git"
-  },
-  "bugs": {
-    "url": "https://github.com/poxiao33/toSub2/issues"
-  },
-  "homepage": "https://github.com/poxiao33/toSub2#readme",
   "dependencies": {
     "@asukacc/liquid-sc": "^0.4.0",
     "@tailwindcss/vite": "^4.3.5",
