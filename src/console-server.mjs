@@ -233,7 +233,7 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "GET" && requestUrl.pathname === "/api/jobs") {
     const requestedPage = Math.max(1, Number.parseInt(requestUrl.searchParams.get("page") || "1", 10) || 1);
     const requestedPageSize = normalizeJobsPageSize(requestUrl.searchParams.get("pageSize"));
-    await sendJobsPage(res, requestedPage, null, requestUrl.searchParams.get("search") || "", requestedPageSize);
+    await sendJobsPage(res, requestedPage, null, requestUrl.searchParams.get("search") || "", requestedPageSize, normalizeJobSort(requestUrl.searchParams.get("sort"), requestUrl.searchParams.get("order")));
     return;
   }
 
@@ -242,7 +242,7 @@ async function handleApi(req, res, requestUrl) {
     const requestedPage = Math.max(1, Number.parseInt(body.page || "1", 10) || 1);
     const requestedPageSize = normalizeJobsPageSize(body.pageSize);
     const emails = Array.isArray(body.emails) && body.emails.length ? normalizeEmailFilter(body.emails) : null;
-    await sendJobsPage(res, requestedPage, emails, body.search || "", requestedPageSize);
+    await sendJobsPage(res, requestedPage, emails, body.search || "", requestedPageSize, normalizeJobSort(body.sort, body.order));
     return;
   }
 
@@ -555,10 +555,7 @@ async function handleApi(req, res, requestUrl) {
     const body = await readJson(req);
     let smsClient;
     try {
-      smsClient = createSmsProvider(providerOptionsMatch[1], body.config, {
-        lubanApiBase: process.env.LUBAN_SMS_API_BASE,
-        smsBowerApiBase: process.env.SMSBOWER_API_BASE,
-      });
+      smsClient = createSmsProvider(providerOptionsMatch[1], body.config);
       if (!smsClient.listNumberOptions) throw httpError(400, "该接码平台不支持价格查询");
       const options = await smsClient.listNumberOptions();
       sendJson(res, 200, { providerId: smsClient.id, options });
@@ -569,7 +566,7 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
-  const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|retry|regenerate|relogin|setup-2fa|add-password|logs|download|credentials|sms-number|luban-number))?$/.exec(requestUrl.pathname);
+  const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|retry|regenerate|relogin|setup-2fa|add-password|logs|download|credentials|sms-number|luban-number|change-number))?$/.exec(requestUrl.pathname);
   if (!match) {
     sendJson(res, 404, { error: "Not found" });
     return;
@@ -613,6 +610,12 @@ async function handleApi(req, res, requestUrl) {
       ? { apiKey: body.apiKey, serviceId: body.serviceId }
       : body.config;
     await withEmailJobLock(job.email, () => acquireSmsNumber(job, providerId, config));
+    sendJson(res, 200, { job: publicJob(job) });
+    return;
+  }
+  if (req.method === "POST" && action === "change-number") {
+    const body = await readJson(req);
+    await withEmailJobLock(job.email, () => changeSmsNumber(job, body.providerId, body.config));
     sendJson(res, 200, { job: publicJob(job) });
     return;
   }
@@ -667,7 +670,27 @@ function normalizeJobsPageSize(value) {
   return Math.min(MAX_PAGE_SIZE, parsed);
 }
 
-async function sendJobsPage(res, requestedPage, emailFilter = null, emailQuery = "", pageSize = PAGE_SIZE) {
+function normalizeJobSort(sort, order) {
+  return {
+    key: sort === "lastOperationAt" ? "lastOperationAt" : "createdAt",
+    order: order === "asc" ? "asc" : "desc",
+  };
+}
+
+function jobSortValue(job, key) {
+  if (key === "lastOperationAt") return String(job.lastOperationAt || job.createdAt || "");
+  return String(job.createdAt || "");
+}
+
+function compareJobsBySort(sort) {
+  return (left, right) => {
+    const compared = jobSortValue(left, sort.key).localeCompare(jobSortValue(right, sort.key));
+    if (compared !== 0) return sort.order === "asc" ? compared : -compared;
+    return String(right.createdAt || "").localeCompare(String(left.createdAt || ""));
+  };
+}
+
+async function sendJobsPage(res, requestedPage, emailFilter = null, emailQuery = "", pageSize = PAGE_SIZE, sort = normalizeJobSort()) {
   await syncCompletedOutputs();
   const allJobs = listUniqueJobs();
   const emailSet = emailFilter?.length ? new Set(emailFilter) : null;
@@ -677,6 +700,7 @@ async function sendJobsPage(res, requestedPage, emailFilter = null, emailQuery =
     ? allJobs.filter((job) => emailSet.has(job.email.toLowerCase()))
     : allJobs;
   if (query) visibleJobs = visibleJobs.filter((job) => job.email.toLowerCase().includes(query));
+  visibleJobs.sort(compareJobsBySort(sort));
   const total = visibleJobs.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, totalPages);
@@ -685,6 +709,7 @@ async function sendJobsPage(res, requestedPage, emailFilter = null, emailQuery =
     jobs: visibleJobs.slice(start, start + pageSize).map(publicJob),
     selection: visibleJobs.map(publicSelectionJob),
     pagination: { page, pageSize, total, totalPages, totalAll: allJobs.length },
+    sort,
     filter: { active: Boolean(emailSet) || Boolean(query), requested: emailFilter?.length || 0, matched: total, search: query },
     stats: {
       active: allJobs.filter(occupiesActiveSlot).length,
@@ -1976,8 +2001,6 @@ async function acquireSmsNumber(job, providerId, config) {
   let smsClient;
   try {
     smsClient = createSmsProvider(providerId, config, {
-      lubanApiBase: process.env.LUBAN_SMS_API_BASE,
-      smsBowerApiBase: process.env.SMSBOWER_API_BASE,
       acquireCustomSmsEntry,
     });
   } catch (error) {
@@ -2018,6 +2041,129 @@ async function acquireSmsNumber(job, providerId, config) {
     if (error?.status) throw error;
     throw httpError(502, safeSmsProviderError(error, smsClient.apiKey));
   }
+}
+
+async function changeSmsNumber(job, providerId, config) {
+  requireStage(job, "phone_otp");
+  if (["submitting", "submitted", "manual_submitted", "completed"].includes(job.smsStatus)) {
+    throw httpError(409, "验证码已经收到，不能再更换手机号");
+  }
+  if (!job.smsOrderId) throw httpError(409, "当前没有可更换的接码号码");
+  if (job.smsStatus === "requesting") throw httpError(409, "正在获取手机号，请不要重复提交");
+  if (!job.child) throw httpError(409, "登录流程已结束，无法更换手机号");
+
+  const requestedProviderId = String(providerId || job.smsProviderId || "").trim().toLowerCase();
+  if (isRemovedSmsProvider(job.smsProviderId) || isRemovedSmsProvider(requestedProviderId)) {
+    throw httpError(409, "原接码平台已移除，无法自动换号，请手动输入其他手机号");
+  }
+  if (job.smsProviderId && requestedProviderId && requestedProviderId !== job.smsProviderId) {
+    throw httpError(409, `当前号码属于${job.smsProviderName || "原接码平台"}，请切换回该平台后再换号`);
+  }
+
+  let nextClient;
+  try {
+    nextClient = createSmsProvider(requestedProviderId, config, {
+      acquireCustomSmsEntry,
+    });
+  } catch (error) {
+    throw httpError(400, safeSmsProviderError(error, config?.apiKey));
+  }
+
+  const smsClient = job.smsClient || nextClient;
+  if (!job.smsClient) job.smsClient = smsClient;
+  const requestId = job.smsOrderId;
+  const providerName = job.smsProviderName || smsClient.name || "接码平台";
+  stopSmsPolling(job);
+
+  try {
+    await smsClient.release(requestId);
+  } catch (error) {
+    if (isSmsActivationCancelled(error)) {
+      appendJobLog(job, `[sms] ${providerName} 当前号码已经取消，正在更换。\n`);
+    } else {
+      resumeSmsPollingAfterCancelFailure(job);
+      if (isEarlyCancelDenied(error)) {
+        throw httpError(409, "当前订单暂时不允许取消，请稍后再换号");
+      }
+      throw httpError(502, safeSmsProviderError(error, smsClient.apiKey));
+    }
+  }
+
+  job.smsOrderId = null;
+  job.smsNumber = null;
+  job.smsLastSubmittedCode = null;
+  job.smsStatus = "idle";
+  job.smsError = null;
+  job.currentPhone = null;
+  job.phoneError = null;
+  job.parserTail = "";
+  setStage(job, "working", "正在更换手机号");
+  appendJobLog(job, `[sms] 已取消 ${providerName} 当前号码，正在获取新号码。\n`);
+  job.child.stdin.write("p\n");
+  touch(job);
+
+  try {
+    await waitForJobStatus(job, "phone", 20_000);
+  } catch (error) {
+    job.smsStatus = "error";
+    job.smsError = error.message;
+    touch(job);
+    throw error;
+  }
+
+  await acquireSmsNumber(job, requestedProviderId, config);
+}
+
+function resumeSmsPollingAfterCancelFailure(job) {
+  if (!job.smsOrderId || !job.smsClient || job.status !== "phone_otp" || !job.child) return;
+  job.smsStatus = "number_acquired";
+  job.smsError = null;
+  void beginSmsPolling(job);
+}
+
+function waitForJobStatus(job, status, timeoutMs) {
+  const startedAt = Date.now();
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      if (job.status === status) {
+        resolve();
+        return;
+      }
+      if (!job.child || job.child.exitCode !== null || isTerminalStatus(job.status)) {
+        reject(httpError(409, "更换手机号时登录流程已结束"));
+        return;
+      }
+      if (Date.now() - startedAt >= timeoutMs) {
+        reject(httpError(504, "更换手机号超时，请在手机号步骤重新取号"));
+        return;
+      }
+      setTimeout(check, 50);
+    };
+    check();
+  });
+}
+
+function isRemovedSmsProvider(providerId) {
+  return ["luban", "smsbower", "hero"].includes(String(providerId || "").trim().toLowerCase());
+}
+
+function legacySmsProviderName(providerId) {
+  const id = String(providerId || "").trim().toLowerCase();
+  if (id === "smsbower") return "SMSBower";
+  if (id === "hero") return "HeroSMS";
+  return "LubanSMS";
+}
+
+function isEarlyCancelDenied(error) {
+  const code = String(error?.code || "");
+  const message = String(error?.message || "");
+  return code === "EARLY_CANCEL_DENIED" || message.includes("EARLY_CANCEL_DENIED") || message.includes("暂时不允许取消");
+}
+
+function isSmsActivationCancelled(error) {
+  const code = String(error?.code || "");
+  const message = String(error?.message || "");
+  return code === "STATUS_CANCEL" || code === "NO_ACTIVATION" || /已被平台取消|激活订单不存在/.test(message);
 }
 
 async function beginSmsPolling(job) {
@@ -2168,7 +2314,7 @@ function restoredSmsState(metadata = {}) {
   if (!orderId || !number) return newSmsState();
   return {
     smsProviderId: metadata.sms_provider_id || "luban",
-    smsProviderName: metadata.sms_provider_name || (metadata.sms_provider_id === "smsbower" ? "SMSBower" : "LubanSMS"),
+    smsProviderName: metadata.sms_provider_name || legacySmsProviderName(metadata.sms_provider_id),
     smsServiceLabel: metadata.sms_service_label || metadata.luban_service_id || null,
     smsOrderId: String(orderId),
     smsNumber: String(number),
@@ -3351,6 +3497,10 @@ function publicJob(job) {
     smsServiceLabel: job.smsServiceLabel,
     smsStatus: job.smsStatus,
     smsError: job.smsError,
+    smsReplaceable: Boolean(job.smsOrderId)
+      && job.status === "phone_otp"
+      && ["number_acquired", "waiting_sms", "error"].includes(job.smsStatus),
+    smsCodeReceived: ["submitting", "submitted", "manual_submitted", "completed"].includes(job.smsStatus),
     securityCheckRequired: Boolean(job.securityCheckRequired),
     canRetry: ["failed", "canceled", "reauth_required", "resume_available"].includes(job.status),
     canResume: job.status === "resume_available",

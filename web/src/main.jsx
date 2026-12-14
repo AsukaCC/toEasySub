@@ -62,9 +62,9 @@ import {
   formatMailRequestSummary,
   formatMonitorResult,
   formatRelativeMonitorTime,
-  formatSmsCountryName,
   inspectCustomSmsEntries,
   JOBS_PAGE_SIZE_STORAGE_KEY,
+  JOBS_SORT_STORAGE_KEY,
   localTimestamp,
   MAIL_REQUEST_SETTINGS_KEY,
   mergeJobs,
@@ -72,6 +72,7 @@ import {
   parseEmailFilter,
   POLL_INTERVAL_MS,
   readJobsPageSize,
+  readJobsSort,
   readLocalTextSetting,
   readMailRequestSettings,
   readResponse,
@@ -113,6 +114,7 @@ function App() {
   const [batchAction, setBatchAction] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(readJobsPageSize);
+  const [jobSort, setJobSort] = useState(readJobsSort);
   const [pagination, setPagination] = useState({ page: 1, pageSize: 50, total: 0, totalPages: 1 });
   const [stats, setStats] = useState({ active: 0, queued: 0, completed: 0 });
 
@@ -123,8 +125,6 @@ function App() {
   // SMS config
   const [smsSettings, setSmsSettings] = useState(readSmsProviderSettings);
   const [smsSettingsDraft, setSmsSettingsDraft] = useState(readSmsProviderSettings);
-  const [smsNumberOptions, setSmsNumberOptions] = useState([]);
-  const [smsOptionsLoading, setSmsOptionsLoading] = useState(false);
 
   // Mail API config
   const [mailRequestSettings, setMailRequestSettings] = useState(readMailRequestSettings);
@@ -168,6 +168,7 @@ function App() {
   useEffect(() => writeLocalJson(SUB2API_UPLOAD_SETTINGS_KEY, sub2apiSettings), [sub2apiSettings]);
   useEffect(() => writeLocalTextSetting(ACCOUNT_PROXY_STORAGE_KEY, accountProxyUrl.trim()), [accountProxyUrl]);
   useEffect(() => writeLocalTextSetting(JOBS_PAGE_SIZE_STORAGE_KEY, String(pageSize)), [pageSize]);
+  useEffect(() => writeLocalTextSetting(JOBS_SORT_STORAGE_KEY, `${jobSort.key}:${jobSort.order}`), [jobSort]);
 
   function toggleDarkMode() {
     setDarkMode((current) => {
@@ -220,9 +221,16 @@ function App() {
         const data = emailFilter.length || taskEmailQuery
           ? await apiFetch(token, "/api/jobs/query", {
               method: "POST",
-              body: JSON.stringify({ page, pageSize, emails: emailFilter, search: taskEmailQuery }),
+              body: JSON.stringify({
+                page,
+                pageSize,
+                emails: emailFilter,
+                search: taskEmailQuery,
+                sort: jobSort.key,
+                order: jobSort.order,
+              }),
             })
-          : await apiFetch(token, `/api/jobs?page=${page}&pageSize=${pageSize}`);
+          : await apiFetch(token, `/api/jobs?page=${page}&pageSize=${pageSize}&sort=${jobSort.key}&order=${jobSort.order}`);
         if (!stopped) {
           setJobs(data.jobs);
           setJobSelectionIndex(data.selection || data.jobs);
@@ -248,7 +256,7 @@ function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [token, page, pageSize, emailFilter, taskEmailQuery, notifyError]);
+  }, [token, page, pageSize, emailFilter, taskEmailQuery, jobSort, notifyError]);
 
   useEffect(() => {
     if (!token || !features.sub2apiMonitor) return undefined;
@@ -436,39 +444,6 @@ function App() {
       notifyError(requestError.message, "保存邮件 API 配置失败");
     } finally {
       setMailRequestSettingsSaving(false);
-    }
-  }
-
-  async function loadSmsNumberOptions(settings = smsSettingsDraft) {
-    const resolved = resolveSmsProvider(smsProviderDefinitions, settings);
-    if (!resolved.definition?.optionsEndpoint) return;
-    if (!String(resolved.config.apiKey || "").trim()) {
-      toast.warning({ title: "请先填写接码平台 API Key" });
-      return;
-    }
-    setSmsOptionsLoading(true);
-    try {
-      const data = await apiFetch(token, resolved.definition.optionsEndpoint, {
-        method: "POST",
-        body: JSON.stringify({ config: resolved.config }),
-      });
-      const options = Array.isArray(data.options) ? data.options : [];
-      setSmsNumberOptions(options);
-      const current = resolved.config.maxPrice
-        ? options.find((option) => option.country === resolved.config.country) || options[0]
-        : options[0];
-      if (!current) throw new Error("当前没有可购买的国家号码");
-      updateSmsProviderConfig(resolved.id, {
-        country: current.country,
-        maxPrice: String(current.price),
-        countryLabel: formatSmsCountryName(current),
-      });
-      toast.success({ title: `已获取 ${options.length} 个国家实时报价` });
-    } catch (requestError) {
-      setSmsNumberOptions([]);
-      notifyError(requestError.message, "查询接码价格失败");
-    } finally {
-      setSmsOptionsLoading(false);
     }
   }
 
@@ -1133,6 +1108,15 @@ function App() {
         forceReloginAvailable={Boolean(features.forceRelogin)}
         accountProxyUrl={accountProxyUrl}
         onEditAccount={setEditingJob}
+        jobSort={jobSort}
+        onJobSort={(key) => {
+          setJobSort((current) => (
+            current.key === key
+              ? { key, order: current.order === "desc" ? "asc" : "desc" }
+              : { key, order: "desc" }
+          ));
+          setPage(1);
+        }}
       />
 
       {/* Footer Pagination & Page Size */}
@@ -1213,9 +1197,6 @@ function App() {
         smsProviderDefinitions={smsProviderDefinitions}
         draftSmsProvider={draftSmsProvider}
         setSmsSettingsDraft={setSmsSettingsDraft}
-        smsNumberOptions={smsNumberOptions}
-        smsOptionsLoading={smsOptionsLoading}
-        onLoadSmsNumberOptions={loadSmsNumberOptions}
         onUpdateSmsProviderConfig={updateSmsProviderConfig}
         onSaveSmsSettings={saveSmsSettings}
         mailDraft={mailRequestSettingsDraft}

@@ -1,8 +1,7 @@
 export const POLL_INTERVAL_MS = 900;
 export const THEME_STORAGE_KEY = "chatgpt-onboarding.theme";
 export const JOBS_PAGE_SIZE_STORAGE_KEY = "chatgpt-onboarding.jobs-page-size";
-export const LUBAN_API_KEY_STORAGE_KEY = "chatgpt-onboarding.luban-api-key";
-export const LUBAN_SERVICE_ID_STORAGE_KEY = "chatgpt-onboarding.luban-service-id";
+export const JOBS_SORT_STORAGE_KEY = "chatgpt-onboarding.jobs-sort";
 export const SMS_PROVIDER_SETTINGS_KEY = "chatgpt-onboarding.sms-provider-settings-v1";
 export const MAIL_REQUEST_SETTINGS_KEY = "chatgpt-onboarding.mail-request-settings-v1";
 export const SUB2API_UPLOAD_SETTINGS_KEY = "chatgpt-onboarding.sub2api-upload-settings-v1";
@@ -14,21 +13,6 @@ export const SUB2API_ACCOUNT_STATUS_LABELS = {
   inactive: "停用",
   error: "异常",
 };
-
-export const SMS_PROVIDER_EXTERNAL_LINKS = {
-  luban: {
-    href: "https://lubansms.com/",
-    label: "获取 API 密钥",
-  },
-  smsbower: {
-    href: "https://smsbower.app/cabinet/profile",
-    label: "获取 API 密钥",
-  },
-};
-
-const REGION_NAMES = typeof Intl.DisplayNames === "function"
-  ? new Intl.DisplayNames(["zh-CN"], { type: "region" })
-  : null;
 
 export async function apiFetch(token, url, options = {}) {
   const response = await fetch(url, {
@@ -214,6 +198,14 @@ export function readJobsPageSize() {
   return [50, 100, 200, 500].includes(parsed) ? parsed : 50;
 }
 
+export function readJobsSort() {
+  const [key, order] = readLocalTextSetting(JOBS_SORT_STORAGE_KEY).split(":");
+  return {
+    key: key === "lastOperationAt" ? "lastOperationAt" : "createdAt",
+    order: order === "asc" ? "asc" : "desc",
+  };
+}
+
 export function writeLocalJson(key, value) {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
@@ -234,11 +226,10 @@ export function readSmsProviderSettings() {
     }
   } catch {}
   return {
-    selectedProviderId: "luban",
+    selectedProviderId: "custom",
     configs: {
-      luban: {
-        apiKey: readLocalSetting(LUBAN_API_KEY_STORAGE_KEY),
-        serviceId: readLocalSetting(LUBAN_SERVICE_ID_STORAGE_KEY),
+      custom: {
+        entries: "",
       },
     },
   };
@@ -353,7 +344,7 @@ export function withSmsProviderDefaults(definitions, settings) {
   });
   const selectedProviderId = definitions.some((provider) => provider.id === settings?.selectedProviderId)
     ? settings.selectedProviderId
-    : definitions[0]?.id || settings?.selectedProviderId || "luban";
+    : definitions[0]?.id || "custom";
   return { selectedProviderId, configs };
 }
 
@@ -407,20 +398,6 @@ export function inspectCustomSmsEntries(value) {
     phones.add(phone);
   }
   return { count: phones.size, error: "" };
-}
-
-export function formatSmsCountryName(option) {
-  if (option.iso && REGION_NAMES) {
-    try {
-      return REGION_NAMES.of(option.iso) || option.title;
-    } catch {}
-  }
-  return option.title || `国家 ${option.country}`;
-}
-
-export function formatSmsPriceOption(option) {
-  const name = formatSmsCountryName(option);
-  return `${name} | 价格 ${option.price} | 库存 ${option.count}`;
 }
 
 export function mergeJobs(...groups) {

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  ArrowUpDown,
   Ban,
   Check,
   ChevronDown,
@@ -49,7 +50,7 @@ import {
   smsStatusText,
 } from "../lib/console-utils.js";
 
-const GRID_COLUMNS = "grid-cols-[40px_minmax(220px,1.25fr)_112px_minmax(280px,1.9fr)_136px_220px]";
+const GRID_COLUMNS = "grid-cols-[40px_minmax(180px,1.1fr)_100px_minmax(220px,1.45fr)_148px_168px_188px]";
 
 const STATUS_META = {
   queued: { label: "排队中", variant: "secondary", spinning: false },
@@ -94,13 +95,15 @@ export function VirtualJobList({
   forceReloginAvailable,
   accountProxyUrl,
   onEditAccount,
+  jobSort = { key: "createdAt", order: "desc" },
+  onJobSort,
 }) {
   const scrollParentRef = useRef(null);
 
   const rowVirtualizer = useVirtualizer({
     count: jobs.length,
     getScrollElement: () => scrollParentRef.current,
-    estimateSize: (index) => (jobs[index]?.id === expandedJobId ? 330 : 76),
+    estimateSize: (index) => (jobs[index]?.id === expandedJobId ? 340 : 84),
     overscan: 6,
     getItemKey: (index) => jobs[index]?.id ?? index,
   });
@@ -112,7 +115,7 @@ export function VirtualJobList({
   return (
     <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-xs">
       <div className="overflow-x-auto">
-        <div className="min-w-[960px]">
+        <div className="min-w-[1160px]">
           {/* Sticky Table Header */}
           <div
             className={cn(
@@ -132,7 +135,8 @@ export function VirtualJobList({
             <div>账号与方式</div>
             <div>状态</div>
             <div>当前进度与交互</div>
-            <div>最近操作</div>
+            <JobSortButton label="创建时间" sortKey="createdAt" jobSort={jobSort} onJobSort={onJobSort} />
+            <JobSortButton label="最近操作时间" sortKey="lastOperationAt" jobSort={jobSort} onJobSort={onJobSort} />
             <div className="text-right">操作</div>
           </div>
 
@@ -279,6 +283,32 @@ function JobRow({
     } catch {
       onError("无法自动复制，请手动选择 2FA 密钥");
     }
+  }
+
+  function changeNumberTitle() {
+    if (job.smsCodeReceived) return "验证码已收到，不能更换号码";
+    if (job.smsReplaceable && !smsProvider.ready) return "请先完成接码平台配置";
+    if (job.smsReplaceable) return "取消当前号码并重新获取";
+    return "当前没有可更换的接码号码，将返回重新输入";
+  }
+
+  async function changeSmsNumber() {
+    if (job.smsCodeReceived) {
+      onError("验证码已收到，不能更换号码");
+      return;
+    }
+    if (!job.smsReplaceable) {
+      await sendInput("change_phone", "");
+      return;
+    }
+    if (!smsProvider.ready) {
+      onError("请先完成接码平台配置");
+      return;
+    }
+    await runJobAction("change-number", {
+      providerId: smsProvider.id,
+      config: smsProvider.config,
+    }, "已更换手机号，正在等待新的短信");
   }
 
   async function requestSmsNumber() {
@@ -487,16 +517,19 @@ function JobRow({
                     <RefreshCw className="size-3" />
                     重发
                   </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => sendInput("change_phone", "")}
-                    disabled={submitting}
-                  >
-                    <RotateCcw className="size-3" />
-                    换号
-                  </Button>
+                  <span title={changeNumberTitle()}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={changeSmsNumber}
+                      loading={submitting || job.smsStatus === "requesting"}
+                      disabled={job.smsCodeReceived || (job.smsReplaceable && !smsProvider.ready)}
+                    >
+                      <RotateCcw className="size-3" />
+                      换号
+                    </Button>
+                  </span>
                 </>
               )}
               {job.status === "phone" && smsProviderAvailable && (
@@ -517,12 +550,18 @@ function JobRow({
           )}
         </div>
 
-        {/* Time */}
-        <div className="space-y-0.5 text-xs">
+        <time
+          className="block truncate font-mono text-xs text-foreground"
+          dateTime={job.createdAt}
+          title={`账号创建时间：${formatDateTime(job.createdAt)}`}
+        >
+          {formatDateTime(job.createdAt)}
+        </time>
+        <div className="min-w-0 space-y-0.5 text-xs">
           <time
-            className="block font-mono text-foreground"
+            className="block truncate font-mono text-foreground"
             dateTime={job.lastOperationAt || job.createdAt}
-            title={`创建时间：${formatDateTime(job.createdAt)}`}
+            title={`${operationLabel(job.lastOperationType)}：${formatDateTime(job.lastOperationAt || job.createdAt)}`}
           >
             {formatDateTime(job.lastOperationAt || job.createdAt)}
           </time>
@@ -853,4 +892,27 @@ function getInputConfig(status, currentPhone) {
     };
   }
   return null;
+}
+
+function JobSortButton({ label, sortKey, jobSort, onJobSort }) {
+  const active = jobSort?.key === sortKey;
+  const ascending = active && jobSort.order === "asc";
+  const directionLabel = !active ? "未排序" : ascending ? "从旧到新" : "从新到旧";
+  return (
+    <button
+      type="button"
+      className={cn(
+        "inline-flex cursor-pointer items-center gap-1 rounded-sm text-left hover:text-foreground",
+        active ? "font-semibold text-foreground" : "text-muted-foreground",
+      )}
+      aria-pressed={active}
+      title={`按${label}排序，当前${directionLabel}。再点一次可切换方向`}
+      onClick={() => onJobSort?.(sortKey)}
+    >
+      {label}
+      {active
+        ? (ascending ? <ChevronUp className="size-3.5 shrink-0" /> : <ChevronDown className="size-3.5 shrink-0" />)
+        : <ArrowUpDown className="size-3.5 shrink-0 opacity-70" />}
+    </button>
+  );
 }

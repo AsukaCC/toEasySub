@@ -36,10 +36,7 @@ import { Textarea } from "@asukacc/liquid-sc/textarea";
 import { cn } from "@asukacc/liquid-sc/utils";
 import {
   formatMonitorResult,
-  formatSmsCountryName,
-  formatSmsPriceOption,
   formatSub2ApiProxy,
-  SMS_PROVIDER_EXTERNAL_LINKS,
   withSmsProviderDefaults,
 } from "../lib/console-utils.js";
 import { Sub2ApiAccountList } from "./Sub2ApiAccountList.jsx";
@@ -72,9 +69,6 @@ export function SettingsSheet({
   smsProviderDefinitions,
   draftSmsProvider,
   setSmsSettingsDraft,
-  smsNumberOptions,
-  smsOptionsLoading,
-  onLoadSmsNumberOptions,
   onUpdateSmsProviderConfig,
   onSaveSmsSettings,
   // Mail API
@@ -495,17 +489,6 @@ export function SettingsSheet({
                           ))}
                         </TabsList>
                       </Tabs>
-                      {SMS_PROVIDER_EXTERNAL_LINKS[draftSmsProvider.id] && (
-                        <a
-                          className={buttonVariants({ variant: "link", size: "xs" })}
-                          href={SMS_PROVIDER_EXTERNAL_LINKS[draftSmsProvider.id].href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          {SMS_PROVIDER_EXTERNAL_LINKS[draftSmsProvider.id].label}
-                          <ExternalLink className="size-3" />
-                        </a>
-                      )}
                     </div>
 
                     {draftSmsProvider.definition && (
@@ -517,55 +500,11 @@ export function SettingsSheet({
                           {draftSmsProvider.definition.fields
                             .filter((field) => field.type !== "hidden")
                             .map((field) => {
-                              const wide = ["price-select", "textarea"].includes(field.type);
+                              const wide = field.type === "textarea";
                               return (
                                 <div key={field.key} className={cn("space-y-1.5", wide && "sm:col-span-2")}>
                                   <Label required={field.required !== false}>{field.label}</Label>
-                                  {field.type === "price-select" ? (
-                                    <div className="flex items-center gap-2">
-                                      <div className="flex-1">
-                                        <NativeSelect
-                                          value={draftSmsProvider.config.country || ""}
-                                          onChange={(event) => {
-                                            const selected = smsNumberOptions.find(
-                                              (option) => option.country === event.target.value,
-                                            );
-                                            if (!selected) return;
-                                            onUpdateSmsProviderConfig(draftSmsProvider.id, {
-                                              country: selected.country,
-                                              maxPrice: String(selected.price),
-                                              countryLabel: formatSmsCountryName(selected),
-                                            });
-                                          }}
-                                          disabled={!smsNumberOptions.length || smsOptionsLoading}
-                                          aria-label="国家与价格"
-                                        >
-                                          {!smsNumberOptions.length && (
-                                            <NativeSelectOption value={draftSmsProvider.config.country || ""}>
-                                              {smsOptionsLoading ? "正在查询实时价格..." : "请先查询实时价格"}
-                                            </NativeSelectOption>
-                                          )}
-                                          {smsNumberOptions.map((option) => (
-                                            <NativeSelectOption key={option.country} value={option.country}>
-                                              {formatSmsPriceOption(option)}
-                                            </NativeSelectOption>
-                                          ))}
-                                        </NativeSelect>
-                                      </div>
-                                      <Button
-                                        type="button"
-                                        variant="outline"
-                                        size="sm"
-                                        onClick={() => onLoadSmsNumberOptions()}
-                                        loading={smsOptionsLoading}
-                                        loadingText="查询中"
-                                        disabled={!draftSmsProvider.config.apiKey}
-                                      >
-                                        <RefreshCw className="size-3.5" />
-                                        查价
-                                      </Button>
-                                    </div>
-                                  ) : field.type === "textarea" ? (
+                                  {field.type === "textarea" ? (
                                     <Textarea
                                       value={draftSmsProvider.config[field.key] || ""}
                                       onChange={(event) => onUpdateSmsProviderConfig(draftSmsProvider.id, {
